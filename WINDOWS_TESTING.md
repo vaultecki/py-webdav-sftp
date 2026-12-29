@@ -1,65 +1,64 @@
 # Windows-Testcheckliste
 
-Manueller Testplan für Funktionen, die von hier aus (Linux, kein Windows verfügbar)
-nicht automatisiert getestet werden konnten: GUI-Rendering, `net use`-Verhalten,
-Windows-Explorer-Integration. Ca. 15-20 Minuten.
+Manueller Testplan für das, was unter Linux nicht automatisiert getestet werden kann:
+GUI-Rendering und das Verhalten des Windows-Explorers. Ca. 15 Minuten.
 
-Voraussetzungen: Windows-Rechner (Client-Edition, kein Server ohne WebClient-Feature),
-Python 3.8+, Zugriff auf einen echten SSH/SFTP-Server zum Testen.
+Voraussetzungen: Windows-Rechner mit `WebClient`-Dienst (bei Client-Editionen
+vorhanden), Python 3.12+, Zugriff auf einen SSH/SFTP-Server. Adminrechte und
+Laufwerksbuchstaben sind nicht nötig.
 
 ## 0. Setup
 
-- [X] `pip install .` läuft ohne Fehler durch
-- [X] `~/.ssh/config` enthält einen Test-Host mit funktionierendem Key-Login
-- [X] `ssh <host>` funktioniert manuell in der Kommandozeile (Key-Auth, keine Passwortabfrage)
+- [ ] `pip install .` läuft ohne Fehler durch
+- [ ] `~/.ssh/config` enthält einen Test-Host mit funktionierendem Key-Login
+- [ ] `ssh <host>` funktioniert ohne Passwortabfrage
 
-## 1. GUI - Grundfunktion
+## 1. GUI
 
-- [X] `python main.py` startet, Fenster öffnet sich ohne Exceptions in der Konsole
-- [X] SSH-Config-Pfad wird korrekt vorbefüllt, "Laden" zeigt Hosts aus der Config im Dropdown
-- [X] Host auswählen, Remote-Path setzen (z.B. ein Testverzeichnis mit ein paar Dateien), "Starten" klicken
-- [X] Status wechselt Gestoppt → Verbinde... → Läuft (grün)
-- [X] Log-Fenster zeigt Verbindungsaufbau-Meldungen
+- [ ] `python main.py` startet ohne Exceptions, "Laden" zeigt die Hosts aus der SSH-Config
+- [ ] Rechte-Maske: `640` bei Dateien zeigt `rw-r-----`, leeres Feld zeigt "Standard des Servers (umask)", `999` zeigt "ungültig"
+- [ ] Mit ungültigen Rechten "Starten" → Fehlermeldung, Server startet nicht
+- [ ] Host und Remote-Path setzen, Rechte `640`/`750` eintragen, "Starten" → Status "Läuft", Log zeigt beide Adressen
+- [ ] Konfiguration speichern, neu starten → Rechte sind noch eingetragen
+- [ ] Fenster bei laufendem Server schließen → der Python-Prozess beendet sich
 
-## 2. GUI - Auto-Mount (Laufwerksbuchstabe)
+## 2. Zugriff im Explorer
 
-- [X] Dropdown "Laufwerk (Windows)" zeigt Buchstaben D-Z + "Deaktiviert" zur Auswahl
-- [X] Buchstaben auswählen, der noch nicht belegt ist (z.B. `X`), Server starten
-- [ ] Log zeigt `Laufwerk X: erfolgreich auf \\localhost@<port>\DavWWWRoot gemountet`
-- [ ] Explorer öffnen → Laufwerk `X:` ist da und zeigt den Remote-Path-Inhalt
-- [ ] "Stoppen" klicken → Log zeigt `Laufwerk X: getrennt`
-- [ ] Explorer: Laufwerk `X:` ist verschwunden (nicht nur "nicht erreichbar", sondern wirklich weg aus "Dieser PC")
-- [ ] **Fehlerfall**: Laufwerk `X:` manuell schon anderweitig belegen (z.B. `net use X: \\anderer-pfad`), dann Server mit `X` starten → Server startet trotzdem erfolgreich (Status "Läuft"), Log zeigt eine Warnung statt eines Absturzes. Danach `net use X: /delete` zum Aufräumen.
+- [ ] `\\localhost@<port>\DavWWWRoot` in die Adresszeile eingeben → Inhalt des Remote-Path erscheint
+- [ ] `http://localhost:<port>` im Browser zeigt das Listing
 
-## 3. Dateioperationen über das gemountete Laufwerk
+## 3. Dateioperationen im Explorer
 
-Alles über den Explorer auf `X:`, nicht über SFTP direkt - wir testen den WebDAV-Pfad.
+- [ ] **Ordner anlegen** (Rechtsklick → Neu → Ordner) und direkt benennen
+- [ ] Unterordner darin anlegen, Name mit Umlaut und Leerzeichen
+- [ ] Neue Textdatei anlegen, Inhalt speichern, wieder öffnen
+- [ ] Bestehende Datei ändern und speichern
+- [ ] Datei und Ordner umbenennen, in Unterordner verschieben, kopieren
+- [ ] Ordner mit Inhalt löschen
+- [ ] Datei > 50 MB kopieren → schlägt fehl (bekanntes `WebClient`-Limit, siehe README)
 
-- [ ] Bestehende Datei öffnen (z.B. Textdatei in Editor) - Inhalt korrekt
-- [ ] Neue Datei erstellen (Rechtsklick → Neu → Textdokument), Inhalt reinschreiben, speichern, schließen, wieder öffnen - Inhalt ist da (das ist der Bug, den wir in dieser Session gefixt haben - hier zeigt sich ob der Fix wirklich greift)
-- [ ] Bestehende Datei überschreiben/speichern (in Editor ändern, speichern) - Änderung bleibt erhalten
-- [ ] Datei umbenennen
-- [ ] Datei in Unterordner verschieben (drag&drop)
-- [ ] Datei kopieren (Strg+C/Strg+V) in denselben oder anderen Ordner
-- [ ] Ordner anlegen
-- [ ] Datei/Ordner löschen
-- [ ] Eine Datei >50 MB kopieren → erwartet: schlägt fehl (bekanntes `WebClient`-Limit, siehe README). Falls das getestet werden soll ohne den Fehler: `FileSizeLimitInBytes` per Registry hochsetzen (siehe README-Troubleshooting), `WebClient`-Dienst neu starten, erneut versuchen
+## 4. Änderungszeiten
 
-## 4. CLI
+- [ ] Spalte "Änderungsdatum" stimmt mit `ls -l` auf dem Server überein (Zeitzone beachten)
+- [ ] Alte lokale Datei auf den Server kopieren → Änderungsdatum bleibt erhalten, auch laut `ls -l`
+- [ ] Datei vom Server auf den Desktop kopieren → Änderungsdatum bleibt erhalten
+
+## 5. Rechte
+
+- [ ] `ls -l` auf dem Server: neue Dateien haben `-rw-r-----`, neue Ordner `drwxr-x---`
+- [ ] Bestehende Datei mit anderen Rechten überschreiben → Rechte bleiben unverändert
+
+## 6. CLI
 
 - [ ] `python cli.py --help` zeigt alle Optionen
-- [ ] `python cli.py --host <host> --remote-path <pfad> --drive-letter X` startet, Log zeigt Mount-Erfolg
-- [ ] Laufwerk `X:` im Explorer sichtbar, Dateizugriff funktioniert (wie oben, reicht ein Kurztest: eine Datei lesen und eine schreiben)
-- [ ] `Strg+C` im Terminal → Server stoppt sauber, Log zeigt `Server wird gestoppt...` / `Auf Wiedersehen!`, Laufwerk `X:` ist danach weg
+- [ ] `python cli.py --host <host> --remote-path <pfad> --file-mode 640 --dir-mode 750` startet, Zugriff im Explorer klappt
+- [ ] `Strg+C` → Server stoppt, der Prozess beendet sich
 
-## 5. Autostart (GUI)
+## 7. Autostart (GUI)
 
-- [ ] "Autostart" aktivieren, Konfiguration speichern, Anwendung schließen und neu starten
-- [ ] Server startet automatisch, Fenster minimiert sich, Laufwerk wird automatisch gemountet
+- [ ] "Autostart" aktivieren, speichern, Anwendung neu starten → Server startet, Fenster minimiert sich
 
 ## Ergebnis
-
-Kurz hier eintragen (oder als Notiz zurückmelden), was nicht wie erwartet lief:
 
 ```
 Datum:

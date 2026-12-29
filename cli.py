@@ -9,20 +9,27 @@ import logging
 import signal
 import sys
 
-from cheroot import wsgi
-from wsgidav.wsgidav_app import WsgiDAVApp
-
-import windows_mount
-from webdav_sftp import SFTPConfig, SFTPProvider
+from webdav_server import access_urls, create_server
+from webdav_sftp import SFTPConfig, SFTPProvider, parse_mode
 
 _logger = logging.getLogger(__name__)
+
+
+def _mode_arg(directory):
+    def convert(text):
+        try:
+            return parse_mode(text, directory=directory)
+        except ValueError as e:
+            raise argparse.ArgumentTypeError(str(e)) from e
+
+    return convert
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         prog="pydavsftp",
         description="WebDAV-Server mit SFTP-Backend - verbindet einen entfernten "
-                     "SSH/SFTP-Server per WebDAV (z.B. als Laufwerk in Windows).",
+                     "SSH/SFTP-Server per WebDAV (z.B. für den Windows-Explorer).",
     )
     parser.add_argument(
         "--host", required=True,
@@ -49,9 +56,14 @@ def parse_args(argv=None):
         help="SSH-Verbindungs-Timeout in Sekunden (Default: 10)",
     )
     parser.add_argument(
-        "--drive-letter", default=None, metavar="LETTER",
-        help="Windows: Laufwerksbuchstabe zum automatischen Einbinden per 'net use' "
-             "(z.B. X). Wirkungslos auf anderen Betriebssystemen.",
+        "--file-mode", type=_mode_arg(directory=False), default=None, metavar="OCTAL",
+        help="Rechte für neu angelegte Dateien, z.B. 644 "
+             "(Default: umask des Servers)",
+    )
+    parser.add_argument(
+        "--dir-mode", type=_mode_arg(directory=True), default=None, metavar="OCTAL",
+        help="Rechte für neu angelegte Ordner, z.B. 755 "
+             "(Default: umask des Servers)",
     )
     parser.add_argument(
         "--log-level", default="INFO",
@@ -75,54 +87,22 @@ def run(args):
             pool_size=args.pool_size,
         )
         config.connection_timeout = args.connection_timeout
+        config.file_mode = args.file_mode
+        config.dir_mode = args.dir_mode
     except Exception as e:
         _logger.critical(f"Fehler beim Initialisieren: {e}")
         _logger.critical("Bitte SSH-Konfiguration überprüfen!")
         return 1
 
+    try:
+        provider = SFTPProvider(config)
+    except Exception as e:
+        _logger.critical(f"SSH-Verbindung fehlgeschlagen: {e}")
+        return 1
+
     # Ab hier ist der Pool offen - garantiert schließen, egal wie der Server endet.
-    with SFTPProvider(config) as provider:
-        webdav_config = {
-            "provider_mapping": {
-                "/": provider,
-            },
-            "http_authenticator": {
-                "domain_controller": None  # Keine WebDAV-Auth
-            },
-            "simple_dc": {
-                "user_mapping": {
-                    "*": True  # Nur relevant, falls doch mal Auth aktiviert wird
-                }
-            },
-            "verbose": 1,
-            "logging": {
-                "enable": True,
-                "enable_loggers": [],
-            },
-        }
-
-        app = WsgiDAVApp(webdav_config)
-
-        server = wsgi.Server(
-            bind_addr=("localhost", args.port),
-            wsgi_app=app,
-            numthreads=10,
-        )
-
-        # prepare() bindet den Socket - erst danach ist der Server erreichbar
-        # und ein Auto-Mount unter Windows kann sinnvoll versucht werden.
-        server.prepare()
-
-        _logger.info("=" * 60)
-        _logger.info("WebDAV-SFTP Server gestartet")
-        _logger.info(f"URL: http://localhost:{args.port}/")
-        _logger.info(f"Backend: {config.user}@{config.host}:{config.remote_path}")
-        _logger.info(f"Connection Pool: {config.pool_size} Verbindungen")
-        _logger.info("=" * 60)
-
-        mounted = False
-        if args.drive_letter:
-            mounted = windows_mount.mount_drive(args.drive_letter, args.port)
+    with provider:
+        server = create_server(provider, args.port)
 
         def handle_sigterm(signum, frame):
             raise KeyboardInterrupt()
@@ -130,15 +110,27 @@ def run(args):
         signal.signal(signal.SIGTERM, handle_sigterm)
 
         try:
+            # prepare() bindet den Socket - erst danach ist der Server erreichbar
+            server.prepare()
+
+            _logger.info("=" * 60)
+            _logger.info("WebDAV-SFTP Server gestartet")
+            for url in access_urls(args.port):
+                _logger.info(f"Adresse: {url}")
+            _logger.info(f"Backend: {config.user}@{config.host}:{config.remote_path}")
+            _logger.info(f"Connection Pool: {config.pool_size} Verbindungen")
+            _logger.info("=" * 60)
+
             server.serve()
         except KeyboardInterrupt:
             _logger.info("Server wird gestoppt...")
+        except OSError as e:
+            _logger.critical(f"Server konnte nicht gestartet werden: {e}")
+            return 1
         finally:
-            if mounted:
-                windows_mount.unmount_drive(args.drive_letter)
             server.stop()
-            _logger.info("Auf Wiedersehen!")
 
+    _logger.info("Auf Wiedersehen!")
     return 0
 
 

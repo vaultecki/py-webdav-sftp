@@ -1,17 +1,15 @@
 import itertools
 import logging
+import stat
 import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from cheroot import wsgi
-from wsgidav.wsgidav_app import WsgiDAVApp
-
 import ssh_helper
-import windows_mount
 from config_manager import ConfigManager
-from webdav_sftp import SFTPConfig, SFTPProvider
+from webdav_server import access_urls, create_server
+from webdav_sftp import SFTPConfig, SFTPProvider, parse_mode
 
 logging.basicConfig(
     level=logging.INFO,
@@ -19,10 +17,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-DRIVE_LETTER_DISABLED = "Deaktiviert"
-DRIVE_LETTER_CHOICES = [DRIVE_LETTER_DISABLED] + [
-    chr(c) for c in range(ord("D"), ord("Z") + 1)
-]
+# Vorschläge in der Rechte-Maske, eigene Oktalwerte sind ebenfalls möglich.
+# Leer = umask des Servers.
+FILE_MODE_CHOICES = ["", "600", "640", "644", "660", "664", "666"]
+DIR_MODE_CHOICES = ["", "700", "750", "755", "770", "775", "777"]
 
 DEFAULT_CONNECTION = {
     "ssh_config_file": "~/.ssh/config",
@@ -30,9 +28,22 @@ DEFAULT_CONNECTION = {
     "remote_path": "/tmp",
     "pool_size": 3,
     "webdav_port": 8080,
-    "drive_letter": "",
+    "file_mode": "",
+    "dir_mode": "",
     "autostart": False,
 }
+
+
+def describe_mode(text, directory=False):
+    """Erklärt eine oktale Rechte-Angabe für die Anzeige neben dem Eingabefeld"""
+    try:
+        mode = parse_mode(text, directory=directory)
+    except ValueError:
+        return "✗ ungültig"
+    if mode is None:
+        return "Standard des Servers (umask)"
+    file_type = stat.S_IFDIR if directory else stat.S_IFREG
+    return stat.filemode(file_type | mode)[1:]
 
 
 class TextHandler(logging.Handler):
@@ -66,19 +77,15 @@ class TextHandler(logging.Handler):
 class WebDAVServerThread(threading.Thread):
     """Thread für einen einzelnen WebDAV-Server"""
 
-    def __init__(
-        self, config, webdav_port, drive_letter=None, error_callback=None, logger=None
-    ):
+    def __init__(self, config, webdav_port, error_callback=None, logger=None):
         super().__init__(daemon=True)
         self.config = config
         self.webdav_port = webdav_port
-        self.drive_letter = drive_letter
         self.server = None
         self.provider = None
         self._stop_event = threading.Event()
         self.error_callback = error_callback
         self.started = False
-        self.mounted = False
         self.logger = logger or logging.getLogger(__name__)
 
     def run(self):
@@ -87,33 +94,7 @@ class WebDAVServerThread(threading.Thread):
             self.logger.info("Erstelle SFTP-Verbindungen...")
             self.provider = SFTPProvider(self.config, logger=self.logger)
 
-            # Konfiguriere WsgiDAV
-            webdav_config = {
-                "provider_mapping": {
-                    "/": self.provider,
-                },
-                "http_authenticator": {
-                    "domain_controller": None
-                },
-                "simple_dc": {
-                    "user_mapping": {
-                        "*": True
-                    }
-                },
-                "verbose": 1,
-                "logging": {
-                    "enable": True,
-                    "enable_loggers": [],
-                }
-            }
-
-            app = WsgiDAVApp(webdav_config)
-
-            self.server = wsgi.Server(
-                bind_addr=("localhost", self.webdav_port),
-                wsgi_app=app,
-                numthreads=10
-            )
+            self.server = create_server(self.provider, self.webdav_port)
 
             # prepare() bindet den Socket bereits - erst danach ist der
             # Server unter dem Port wirklich erreichbar (start() = prepare() + serve()).
@@ -121,21 +102,11 @@ class WebDAVServerThread(threading.Thread):
             self.started = True
             self.logger.info(f"WebDAV Server gestartet auf Port {self.webdav_port}")
 
-            if self.drive_letter:
-                self.mounted = windows_mount.mount_drive(
-                    self.drive_letter, self.webdav_port, logger=self.logger
-                )
-
             self.server.serve()
 
         except Exception as e:
             self.logger.error(f"Fehler beim Starten des Servers: {e}")
-            # Falls Laufwerk/Pool schon aufgebaut wurden, bevor der Fehler
-            # auftrat (z.B. Server stürzt waehrend serve() ab): nichts offen
-            # bzw. gemountet hängen lassen.
-            if self.mounted:
-                windows_mount.unmount_drive(self.drive_letter, logger=self.logger)
-                self.mounted = False
+            # Pool wurde evtl. schon aufgebaut, bevor der Fehler auftrat
             if self.provider:
                 self.provider.pool.close()
             if self.error_callback:
@@ -143,9 +114,6 @@ class WebDAVServerThread(threading.Thread):
 
     def stop(self):
         """Stoppt den Server"""
-        if self.mounted:
-            windows_mount.unmount_drive(self.drive_letter, logger=self.logger)
-            self.mounted = False
         if self.server:
             self.logger.info("Stoppe WebDAV Server...")
             self.server.stop()
@@ -263,19 +231,23 @@ class ConnectionTab:
             width=10,
         ).grid(row=0, column=1, sticky="w", pady=2)
 
-        ttk.Label(webdav_frame, text="Laufwerk (Windows):").grid(
-            row=1, column=0, sticky="w", pady=2
-        )
-        self.drive_letter_var = tk.StringVar(value=DRIVE_LETTER_DISABLED)
-        ttk.Combobox(
-            webdav_frame,
-            textvariable=self.drive_letter_var,
-            values=DRIVE_LETTER_CHOICES,
-            state="readonly",
-            width=12,
-        ).grid(row=1, column=1, sticky="w", pady=2)
-
         webdav_frame.columnconfigure(1, weight=1)
+
+        # === Rechte-Maske ===
+        mode_frame = ttk.LabelFrame(
+            root, text="Rechte für neue Dateien/Ordner auf dem Server", padding=10
+        )
+        mode_frame.pack(fill="x", padx=10, pady=5)
+
+        self.file_mode_var = tk.StringVar()
+        self.dir_mode_var = tk.StringVar()
+        self._add_mode_row(
+            mode_frame, 0, "Dateien:", self.file_mode_var, FILE_MODE_CHOICES
+        )
+        self._add_mode_row(
+            mode_frame, 1, "Ordner:", self.dir_mode_var, DIR_MODE_CHOICES,
+            directory=True,
+        )
 
         # === Einstellungen Frame ===
         settings_frame = ttk.LabelFrame(root, text="Einstellungen", padding=10)
@@ -300,6 +272,22 @@ class ConnectionTab:
         self.log_text.config(yscrollcommand=scrollbar.set)
 
         self._setup_log_handler()
+
+    @staticmethod
+    def _add_mode_row(parent, row, label, variable, choices, directory=False):
+        """Eingabezeile für oktale Rechte mit Klartext-Anzeige (rw-r--r--)"""
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=2)
+        ttk.Combobox(
+            parent, textvariable=variable, values=choices, width=8
+        ).grid(row=row, column=1, sticky="w", padx=5, pady=2)
+        description = ttk.Label(parent)
+        description.grid(row=row, column=2, sticky="w", padx=5, pady=2)
+
+        def update(*_):
+            description.config(text=describe_mode(variable.get(), directory))
+
+        variable.trace_add("write", update)
+        update()
 
     def _setup_log_handler(self):
         """Hängt einen TextHandler an den Tab-eigenen Logger (nicht den Root-Logger),
@@ -336,16 +324,14 @@ class ConnectionTab:
     # ------------------------------------------------------------------------
 
     def to_dict(self):
-        drive_letter = self.drive_letter_var.get()
         return {
             "ssh_config_file": self.ssh_config_var.get(),
             "host": self.host_var.get(),
             "remote_path": self.remote_path_var.get(),
             "pool_size": self.pool_size_var.get(),
             "webdav_port": self.webdav_port_var.get(),
-            "drive_letter": (
-                "" if drive_letter == DRIVE_LETTER_DISABLED else drive_letter
-            ),
+            "file_mode": self.file_mode_var.get().strip(),
+            "dir_mode": self.dir_mode_var.get().strip(),
             "autostart": self.autostart_var.get(),
         }
 
@@ -355,7 +341,8 @@ class ConnectionTab:
         self.remote_path_var.set(d.get("remote_path", "/tmp"))
         self.pool_size_var.set(d.get("pool_size", 3))
         self.webdav_port_var.set(d.get("webdav_port", 8080))
-        self.drive_letter_var.set(d.get("drive_letter", "") or DRIVE_LETTER_DISABLED)
+        self.file_mode_var.set(d.get("file_mode", ""))
+        self.dir_mode_var.set(d.get("dir_mode", ""))
         self.autostart_var.set(d.get("autostart", False))
 
         if self.ssh_config_var.get():
@@ -414,19 +401,19 @@ class ConnectionTab:
                 pool_size=self.pool_size_var.get(),
                 logger=self.logger,
             )
+            sftp_config.file_mode = parse_mode(self.file_mode_var.get())
+            sftp_config.dir_mode = parse_mode(
+                self.dir_mode_var.get(), directory=True
+            )
 
             self.is_running = True
             self.status_label.config(text="● Verbinde...", foreground="orange")
             self.start_button.config(text="Stoppen", state="disabled")
             self.log("⏳ Starte Server, baue SSH-Verbindungen auf...")
 
-            drive_letter = self.drive_letter_var.get()
             self.server_thread = WebDAVServerThread(
                 sftp_config,
                 self.webdav_port_var.get(),
-                drive_letter=(
-                    None if drive_letter == DRIVE_LETTER_DISABLED else drive_letter
-                ),
                 error_callback=self.on_server_error,
                 logger=self.logger,
             )
@@ -453,8 +440,9 @@ class ConnectionTab:
             self.status_label.config(text="● Läuft", foreground="green")
             self.start_button.config(state="normal")
 
-            webdav_url = f"http://localhost:{self.webdav_port_var.get()}"
-            self.log(f"✓ Server gestartet: {webdav_url}")
+            self.log("✓ Server gestartet, erreichbar unter:")
+            for url in access_urls(self.server_thread.webdav_port):
+                self.log(f"  {url}")
 
             sftp_config = self.server_thread.config
             self.log(
@@ -509,7 +497,6 @@ class ThaDAVScpApp:
     def __init__(self, root):
         self.root = root
         self.root.title("ThaDAVSFTP - WebDAV SFTP Bridge")
-        self.root.geometry("700x600")
 
         self.config = ConfigManager(app_name="ThaDAVSFTP", filename="ThaDAVSFTP.config")
         self.tabs = []
@@ -555,7 +542,6 @@ class ThaDAVScpApp:
                     "remote_path": self.config.get("remote_path", "/tmp"),
                     "pool_size": self.config.get("pool_size", 3),
                     "webdav_port": self.config.get("webdav_port", 8080),
-                    "drive_letter": self.config.get("drive_letter", ""),
                     "autostart": self.config.get("autostart", False),
                 }]
                 logger.info("Alte Einzel-Verbindungs-Konfiguration in Tab übernommen")

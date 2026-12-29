@@ -8,11 +8,12 @@ version = "0.1.0"
 description = "WebDAV server that bridges remote SFTP filesystems"
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.8"
+requires-python = ">=3.12"
 dependencies = [
     "paramiko~=4.0.0",
     "WsgiDAV~=4.3.3",
-    "cheroot~=11.0.0",
+    # 11.0.0 beendet sich unter Python < 3.13 nicht (haengender Thread)
+    "cheroot~=11.1.2",
 ]
 
 [project.optional-dependencies]
@@ -29,19 +30,20 @@ py-modules = [
     "config_manager",
     "main",
     "ssh_helper",
+    "webdav_server",
     "webdav_sftp",
-    "windows_mount",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [tool.ruff]
-target-version = "py38"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "PTH"]
 
 [tool.mypy]
+python_version = "3.12"
 exclude = ["venv"]
 ignore_missing_imports = true

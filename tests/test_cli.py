@@ -18,7 +18,8 @@ def test_parse_args_defaults():
     assert args.port == 8080
     assert args.pool_size == 3
     assert args.connection_timeout == 10
-    assert args.drive_letter is None
+    assert args.file_mode is None
+    assert args.dir_mode is None
     assert args.log_level == "INFO"
 
 
@@ -30,7 +31,8 @@ def test_parse_args_custom_values():
         "--port", "9090",
         "--pool-size", "5",
         "--connection-timeout", "30",
-        "--drive-letter", "X",
+        "--file-mode", "640",
+        "--dir-mode", "0750",
         "--log-level", "DEBUG",
     ])
     assert args.host == "myserver"
@@ -39,13 +41,20 @@ def test_parse_args_custom_values():
     assert args.port == 9090
     assert args.pool_size == 5
     assert args.connection_timeout == 30
-    assert args.drive_letter == "X"
+    assert args.file_mode == 0o640
+    assert args.dir_mode == 0o750
     assert args.log_level == "DEBUG"
 
 
 def test_parse_args_rejects_invalid_log_level():
     with pytest.raises(SystemExit):
         cli.parse_args(["--host", "myserver", "--log-level", "VERBOSE"])
+
+
+@pytest.mark.parametrize("option", ["--file-mode", "--dir-mode"])
+def test_parse_args_rejects_invalid_mode(option):
+    with pytest.raises(SystemExit):
+        cli.parse_args(["--host", "myserver", option, "999"])
 
 
 def test_run_returns_error_code_for_broken_ssh_config(tmp_path):
