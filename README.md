@@ -371,7 +371,11 @@ pre-commit install --hook-type pre-commit --hook-type pre-push
 
 ## License
 
-[Apache 2.0]
+Copyright 2025-2026 vaultecki and contributors
+
+PyDAVSFTP is licensed under the [Apache License 2.0](LICENSE).
+
+The dependencies have their own licenses, mostly MIT, BSD and Apache-2.0. The exception is **paramiko**, which is licensed under the **LGPL**. Using the tool creates no obligations, but passing it on together with its dependencies does, for example as an `.exe`. The full list and what to observe: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 ## Contributing
 
