@@ -1,27 +1,69 @@
-import io
-import os
+import getpass
 import logging
-import stat
 import posixpath
-import paramiko
+import shutil
+import socket
+import stat
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from queue import Queue, Empty
-import threading
-from wsgidav.dav_provider import DAVProvider, DAVNonCollection, DAVCollection
-from wsgidav.wsgidav_app import WsgiDAVApp
+from pathlib import Path
+from queue import Empty, Queue
+
+import paramiko
 from wsgidav import util
-from wsgidav.dav_error import DAVError, HTTP_FORBIDDEN, HTTP_NOT_FOUND
-from os.path import expanduser
+from wsgidav.dav_error import (
+    HTTP_BAD_REQUEST,
+    HTTP_FORBIDDEN,
+    HTTP_NOT_FOUND,
+    DAVError,
+)
+from wsgidav.dav_provider import DAVCollection, DAVNonCollection, DAVProvider
 
 import ssh_helper
 
 _logger = logging.getLogger(__name__)
 
+HTTP_SERVICE_UNAVAILABLE = 503
+
+# Wie lange ein Request auf eine freie Pool-Verbindung wartet
+POOL_TIMEOUT = 30
+# Erst nach so vielen Sekunden Leerlauf wird eine Verbindung vor der Nutzung
+# per Roundtrip geprüft (z.B. nach Standby oder VPN-Abbruch)
+IDLE_CHECK_AFTER = 10
+COPY_BUFFER_SIZE = 256 * 1024
+
 
 # ============================================================================
 # KONFIGURATION
 # ============================================================================
+
+def parse_mode(text: str | None, *, directory: bool = False) -> int | None:
+    """Wandelt eine oktale Rechte-Angabe ('644', '0755', '2775') in einen int.
+
+    Leer/None bedeutet "nicht setzen": es gilt die umask des Servers. Rechte,
+    mit denen sich der Eigentümer selbst aussperren würde, werden abgelehnt -
+    neue Dateien/Ordner wären sonst sofort nach dem Anlegen unbenutzbar.
+    """
+    text = (text or "").strip()
+    if not text:
+        return None
+
+    if len(text) not in (3, 4) or any(c not in "01234567" for c in text):
+        raise ValueError(
+            f"Ungültige Rechte {text!r}: erwartet werden 3-4 Oktalziffern, z.B. 644"
+        )
+
+    mode = int(text, 8)
+    required = 0o700 if directory else 0o600
+    if mode & required != required:
+        kind = "Ordner" if directory else "Dateien"
+        raise ValueError(
+            f"Ungültige Rechte {text!r} für {kind}: der Eigentümer braucht "
+            f"mindestens {required:o}"
+        )
+    return mode
+
 
 @dataclass
 class SFTPConfig:
@@ -29,27 +71,34 @@ class SFTPConfig:
     host: str
     remote_path: str
     port: int = 22
-    user: str = None
-    keyfile: str = None
+    user: str | None = None
+    keyfile: str | None = None
     pool_size: int = 3
     connection_timeout: int = 10
+    # Rechte für neu angelegte Dateien/Ordner, None = umask des Servers
+    file_mode: int | None = None
+    dir_mode: int | None = None
 
     @classmethod
     def from_ssh_config(cls, host: str, ssh_config_path: str = "~/.ssh/config",
-                        remote_path: str = "/tmp", pool_size: int = 3):
+                        remote_path: str = "/tmp", pool_size: int = 3, logger=None):
         """Lädt Config aus SSH-Konfigurationsdatei"""
+        log = logger or _logger
         try:
-            data = ssh_helper.get_data_for_host(ssh_conf_file=ssh_config_path, host=host)
+            data = ssh_helper.get_data_for_host(
+                ssh_conf_file=ssh_config_path, host=host
+            )
+            identityfile = data.get("identityfile")
             return cls(
                 host=data.get("hostname", host),
                 port=int(data.get("port", "22")),
-                keyfile=expanduser(data.get("identityfile")) if data.get("identityfile") else None,
-                user=data.get("user", os.getenv("USER", "root")),
+                keyfile=str(Path(identityfile).expanduser()) if identityfile else None,
+                user=data.get("user") or getpass.getuser(),
                 remote_path=remote_path,
                 pool_size=pool_size
             )
         except Exception as e:
-            _logger.error(f"Fehler beim Lesen der SSH-Konfiguration: {e}")
+            log.error(f"Fehler beim Lesen der SSH-Konfiguration: {e}")
             raise
 
 
@@ -58,24 +107,32 @@ class SFTPConfig:
 # ============================================================================
 
 class SFTPConnectionPool:
-    """Thread-sicherer Connection Pool für SFTP-Verbindungen"""
+    """Thread-sicherer Connection Pool für SFTP-Verbindungen.
 
-    def __init__(self, config: SFTPConfig):
+    Die Queue enthält immer genau pool_size Plätze (abzüglich der gerade
+    entnommenen). Ein Platz ist entweder (sftp, Zeitpunkt der letzten Nutzung)
+    oder None - dann wird die Verbindung bei der nächsten Entnahme neu aufgebaut.
+    So schrumpft der Pool nicht, wenn der Server zeitweise nicht erreichbar ist.
+    """
+
+    def __init__(self, config: SFTPConfig, logger=None):
         self.config = config
-        self.pool = Queue(maxsize=config.pool_size)
-        self.lock = threading.Lock()
+        self.pool: Queue = Queue(maxsize=config.pool_size)
         self._closed = False
+        self._logger = logger or _logger
 
-        _logger.info(f"Initialisiere SFTP Connection Pool (Size: {config.pool_size})")
+        self._logger.info(
+            f"Initialisiere SFTP Connection Pool (Size: {config.pool_size})"
+        )
 
         # Initialisiere Pool mit Verbindungen
         for i in range(config.pool_size):
             try:
-                conn = self._create_connection()
-                self.pool.put(conn)
-                _logger.debug(f"Connection {i + 1}/{config.pool_size} erstellt")
+                self.release(self._create_connection())
+                self._logger.debug(f"Connection {i + 1}/{config.pool_size} erstellt")
             except Exception as e:
-                _logger.error(f"Fehler beim Erstellen von Connection {i + 1}: {e}")
+                self._logger.error(f"Fehler beim Erstellen von Connection {i + 1}: {e}")
+                self.close()
                 raise
 
     def _create_connection(self):
@@ -84,109 +141,274 @@ class SFTPConnectionPool:
 
         # Lade bekannte Host-Keys (sicherer als AutoAddPolicy!)
         try:
-            ssh.load_host_keys(expanduser('~/.ssh/known_hosts'))
+            ssh.load_host_keys(str(Path("~/.ssh/known_hosts").expanduser()))
         except FileNotFoundError:
-            _logger.warning("~/.ssh/known_hosts nicht gefunden. Verwende AutoAddPolicy (UNSICHER!)")
+            self._logger.warning(
+                "~/.ssh/known_hosts nicht gefunden. Verwende AutoAddPolicy (UNSICHER!)"
+            )
             ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
 
-        # Verbinde
-        ssh.connect(
-            self.config.host,
-            port=self.config.port,
-            username=self.config.user,
-            key_filename=self.config.keyfile,
-            compress=True,
-            timeout=self.config.connection_timeout
-        )
-
-        sftp = ssh.open_sftp()
-
-        # Aktiviere Keepalive
-        transport = ssh.get_transport()
-        if transport:
-            transport.set_keepalive(30)
-
-        # Validiere Remote-Path
         try:
-            sftp.stat(self.config.remote_path)
-        except FileNotFoundError:
-            raise ValueError(f"Remote path nicht gefunden: {self.config.remote_path}")
+            ssh.connect(
+                self.config.host,
+                port=self.config.port,
+                username=self.config.user,
+                key_filename=self.config.keyfile,
+                compress=True,
+                timeout=self.config.connection_timeout
+            )
+
+            sftp = ssh.open_sftp()
+
+            transport = ssh.get_transport()
+            if transport:
+                transport.set_keepalive(30)
+                # Ohne NODELAY bremsen Nagle + Delayed ACK jeden Datenblock aus
+                # (gemessen: Schreiben ca. 1 statt über 20 MB/s)
+                transport.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+            # Validiere Remote-Path
+            try:
+                sftp.stat(self.config.remote_path)
+            except FileNotFoundError as e:
+                raise ValueError(
+                    f"Remote path nicht gefunden: {self.config.remote_path}"
+                ) from e
+        except Exception:
+            ssh.close()
+            raise
 
         return sftp
 
-    @contextmanager
-    def get_connection(self):
-        """Context Manager für sichere Verbindungs-Nutzung"""
+    @staticmethod
+    def _is_connected(sftp):
+        """Prüft ohne Netzwerk-Roundtrip, ob die Verbindung noch offen ist"""
+        channel = sftp.get_channel()
+        return not channel.closed and channel.get_transport().is_active()
+
+    @staticmethod
+    def _disconnect(sftp):
+        """Schließt SFTP-Kanal und die SSH-Verbindung darunter.
+        sftp.close() allein ließe die SSH-Verbindung offen."""
+        try:
+            transport = sftp.get_channel().get_transport()
+            sftp.close()
+            transport.close()
+        except Exception as e:
+            _logger.debug(f"Fehler beim Trennen ignoriert: {e}")
+
+    def _is_usable(self, sftp, last_used):
+        if not self._is_connected(sftp):
+            return False
+        if time.monotonic() - last_used < IDLE_CHECK_AFTER:
+            return True
+        try:
+            sftp.stat('.')
+            return True
+        except Exception:
+            return False
+
+    def acquire(self):
+        """Entnimmt eine geprüfte Verbindung aus dem Pool. Muss mit release()
+        zurückgegeben werden."""
         if self._closed:
             raise RuntimeError("Connection Pool wurde bereits geschlossen")
 
-        sftp = None
         try:
-            # Hole Verbindung aus Pool (mit Timeout)
-            sftp = self.pool.get(timeout=5)
+            slot = self.pool.get(timeout=POOL_TIMEOUT)
+        except Empty as e:
+            self._logger.error("Pool timeout - alle Verbindungen belegt")
+            raise DAVError(HTTP_SERVICE_UNAVAILABLE, "Server überlastet") from e
 
-            # Teste ob Verbindung noch aktiv ist
-            try:
-                sftp.stat('.')
-            except Exception:
-                _logger.warning("Verbindung tot, erstelle neue...")
-                try:
-                    sftp.close()
-                except:
-                    pass
-                sftp = self._create_connection()
+        if slot is not None:
+            sftp, last_used = slot
+            if self._is_usable(sftp, last_used):
+                return sftp
+            self._logger.warning("Verbindung tot, erstelle neue...")
+            self._disconnect(sftp)
 
-            yield sftp
-
-        except Empty:
-            _logger.error("Pool timeout - alle Verbindungen belegt")
-            raise DAVError(HTTP_FORBIDDEN, "Server überlastet")
+        try:
+            return self._create_connection()
         except Exception as e:
-            _logger.error(f"Fehler bei SFTP-Operation: {e}")
-            # Bei Fehler: Versuche neue Verbindung zu erstellen
-            if sftp:
-                try:
-                    sftp.close()
-                except:
-                    pass
-                try:
-                    sftp = self._create_connection()
-                except Exception as conn_error:
-                    _logger.error(f"Reconnect fehlgeschlagen: {conn_error}")
-                    sftp = None
-            raise
+            self._logger.error(f"Reconnect fehlgeschlagen: {e}")
+            self.pool.put(None)  # Platz behalten, nächster Request versucht es erneut
+            raise DAVError(
+                HTTP_SERVICE_UNAVAILABLE, "SSH-Server nicht erreichbar"
+            ) from e
+
+    def release(self, sftp):
+        """Gibt eine mit acquire() entnommene Verbindung zurück in den Pool"""
+        if self._closed:
+            self._disconnect(sftp)
+        else:
+            self.pool.put((sftp, time.monotonic()))
+
+    @contextmanager
+    def get_connection(self):
+        """Context Manager für sichere Verbindungs-Nutzung.
+
+        Fehler wie "Datei nicht gefunden" sind normale SFTP-Antworten und lassen
+        die Verbindung intakt. Ob sie abgerissen ist, prüft acquire()."""
+        sftp = self.acquire()
+        try:
+            yield sftp
         finally:
-            # Gebe Verbindung zurück in Pool
-            if sftp and not self._closed:
-                self.pool.put(sftp)
+            self.release(sftp)
 
     def close(self):
-        """Schließt alle Verbindungen im Pool"""
-        _logger.info("Schließe Connection Pool...")
+        """Schließt alle Verbindungen im Pool. Gerade entnommene Verbindungen
+        werden bei ihrer Rückgabe geschlossen."""
+        self._logger.info("Schließe Connection Pool...")
         self._closed = True
 
-        while not self.pool.empty():
+        while True:
             try:
-                sftp = self.pool.get_nowait()
-                try:
-                    sftp.close()
-                except:
-                    pass
+                slot = self.pool.get_nowait()
             except Empty:
                 break
+            if slot is not None:
+                self._disconnect(slot[0])
+
+
+# ============================================================================
+# SCHREIB-/LESE-STREAMS
+# ============================================================================
+
+class _SFTPWriteFile:
+    """
+    Wrappt einen SFTP-Filehandle, der zum Schreiben geöffnet wurde.
+    Gibt die Pool-Verbindung bei close() zurück (idempotent, da WsgiDAV
+    close() sowohl selbst als auch über end_write() aufrufen kann).
+    """
+
+    def __init__(self, pool, sftp, remote_file):
+        self._pool = pool
+        self._sftp = sftp
+        self._remote_file = remote_file
+        self._closed = False
+
+    def write(self, data):
+        return self._remote_file.write(data)
+
+    def writelines(self, lines):
+        return self._remote_file.writelines(lines)
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._remote_file.close()
+        finally:
+            self._pool.release(self._sftp)
+
+
+class _SFTPReadFile:
+    """
+    Wrappt einen SFTP-Filehandle, der zum Lesen geöffnet wurde.
+    Streamt direkt vom SFTP-Server statt die komplette Datei vorher in
+    den Speicher zu laden. Gibt die Pool-Verbindung bei close() zurück.
+    """
+
+    def __init__(self, pool, sftp, remote_file, name):
+        self._pool = pool
+        self._sftp = sftp
+        self._remote_file = remote_file
+        self._closed = False
+        self.name = name
+
+    def read(self, size=-1):
+        return self._remote_file.read(size)
+
+    def seek(self, offset, whence=0):
+        return self._remote_file.seek(offset, whence)
+
+    def tell(self):
+        return self._remote_file.tell()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._remote_file.close()
+        finally:
+            self._pool.release(self._sftp)
 
 
 # ============================================================================
 # DAV RESOURCES
 # ============================================================================
 
-class SFTPNonCollection(DAVNonCollection):
+class _SFTPResourceMixin:
+    """Gemeinsame Teile von Datei- und Verzeichnis-Ressource.
+
+    WsgiDAV ruft für MKCOL, DELETE, MOVE, COPY und PROPPATCH Methoden der
+    *Ressource* auf, nicht des Providers. Die SFTP-Arbeit selbst macht der
+    Provider.
+    """
+
+    path: str
+    provider: "SFTPProvider"
+    attr: paramiko.SFTPAttributes
+
+    def get_last_modified(self):
+        return self.attr.st_mtime
+
+    def get_creation_date(self):
+        # SFTP (v3) überträgt kein Erstelldatum - die Änderungszeit ist die beste
+        # verfügbare Näherung.
+        return self.attr.st_mtime
+
+    def set_last_modified(self, dest_path, time_stamp, *, dry_run):
+        """Setzt die Änderungszeit (Epoch-Sekunden oder HTTP-Datum)"""
+        seconds = (
+            time_stamp
+            if isinstance(time_stamp, int)
+            else util.parse_time_string(time_stamp)
+        )
+        if seconds is None:
+            raise DAVError(HTTP_BAD_REQUEST, f"Invalid time stamp: {time_stamp!r}")
+        if not dry_run:
+            self.provider.set_mtime(self.path, seconds)
+        return True
+
+    def delete(self):
+        self.provider.delete(self.path)
+        self.remove_all_locks(recursive=True)
+
+    def support_recursive_move(self, dest_path):
+        return True
+
+    def move_recursive(self, dest_path):
+        self.provider.move(self.path, dest_path)
+        self.remove_all_locks(recursive=True)
+        return []
+
+
+class SFTPNonCollection(_SFTPResourceMixin, DAVNonCollection):
     """Datei-Ressource für WebDAV"""
 
     def __init__(self, path, environ, sftp_provider, file_attr):
         super().__init__(path, environ)
         self.provider = sftp_provider
         self.attr = file_attr
+        self._write_file = None
+
+    def begin_write(self, *, content_type=None):
+        """Öffnet einen SFTP-Filehandle zum Schreiben (über den Connection Pool)"""
+        self._write_file = self.provider.begin_write(self.path)
+        return self._write_file
+
+    def end_write(self, *, with_errors):
+        """Wird von WsgiDAV nach begin_write aufgerufen (auch bei Fehlern,
+        dann ggf. ohne close())"""
+        if self._write_file is not None:
+            self._write_file.close()
+            self._write_file = None
+        if not with_errors:
+            # Größe/Zeit haben sich geändert - WsgiDAV schickt gleich den ETag
+            self.attr = self.provider.get_attr(self.path)
 
     def get_content_length(self):
         return self.attr.st_size
@@ -197,25 +419,67 @@ class SFTPNonCollection(DAVNonCollection):
     def support_etag(self):
         return True
 
+    def support_ranges(self):
+        return True
+
     def get_content(self):
-        return self.provider.get_content_stream(self.path, "rb")
+        return self.provider.get_content_stream(self.path)
+
+    def copy_move_single(self, dest_path, *, is_move):
+        self.provider.copy_file(self.path, dest_path)
 
 
-class SFTPCollection(DAVCollection):
+class SFTPCollection(_SFTPResourceMixin, DAVCollection):
     """Verzeichnis-Ressource für WebDAV"""
 
-    def __init__(self, path, environ, sftp_provider):
+    def __init__(self, path, environ, sftp_provider, dir_attr, is_symlink=False):
         super().__init__(path, environ)
         self.provider = sftp_provider
+        self.attr = dir_attr
+        self._is_symlink = is_symlink
+
+    def is_link(self):
+        return self._is_symlink
 
     def get_member_names(self):
-        _logger.debug(f"SFTPCollection.get_member_names() for {self.path}")
-        return self.provider._sftp_get_member_names(self.path)
+        return [member.name for member in self.get_member_list()]
 
-    def get_member(self, name):
-        _logger.debug(f"SFTPCollection.get_member({name}) for {self.path}")
+    def get_member_list(self):
+        return self.provider.list_members(self.path, self.environ)
+
+    def get_descendants(self, *, depth="infinity", add_self=False, **kwargs):
+        # Verlinkten Verzeichnissen nicht rekursiv folgen (Endlosschleifen);
+        # copy_move_single() kopiert sie als Link.
+        if self._is_symlink and depth == "infinity":
+            return [self] if add_self else []
+        return super().get_descendants(depth=depth, add_self=add_self, **kwargs)
+
+    def create_empty_resource(self, name):
+        """Erstellt eine leere Datei (für PUT/LOCK auf einen unbekannten Pfad)"""
         child_path = util.join_uri(self.path, name)
+        self.provider.create_file(child_path)
         return self.provider.get_resource_inst(child_path, self.environ)
+
+    def create_collection(self, name):
+        """Erstellt ein Unterverzeichnis (MKCOL)"""
+        self.provider.create_collection(util.join_uri(self.path, name))
+
+    def support_recursive_delete(self):
+        return True
+
+    def delete(self):
+        super().delete()
+        return []
+
+    def copy_move_single(self, dest_path, *, is_move):
+        """Kopiert nur das Verzeichnis selbst, den Inhalt übernimmt WsgiDAV"""
+        if self._is_symlink:
+            self.provider.copy_symlink(self.path, dest_path)
+        elif not self.provider.exists(dest_path, self.environ):
+            # Rechte der Quelle übernehmen, falls keine konfiguriert sind
+            self.provider.create_collection(
+                dest_path, default_mode=self.attr.st_mode & 0o777
+            )
 
 
 # ============================================================================
@@ -225,386 +489,251 @@ class SFTPCollection(DAVCollection):
 class SFTPProvider(DAVProvider):
     """WebDAV Provider mit SFTP-Backend und Connection Pooling"""
 
-    def __init__(self, config: SFTPConfig):
+    def __init__(self, config: SFTPConfig, logger=None):
         super().__init__()
         self.config = config
-        self.pool = SFTPConnectionPool(config)
-        _logger.info(f"SFTPProvider initialisiert: {config.user}@{config.host}:{config.port}")
+        self._logger = logger or _logger
+        self.pool = SFTPConnectionPool(config, logger=self._logger)
+        self._remote_root = posixpath.normpath(config.remote_path)
+        self._logger.info(
+            f"SFTPProvider initialisiert: {config.user}@{config.host}:{config.port}"
+        )
 
-    def __del__(self):
-        """Cleanup beim Beenden"""
-        if hasattr(self, 'pool'):
-            self.pool.close()
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.pool.close()
 
     def _to_remote_path(self, dav_path):
-        """Konvertiert DAV-Pfad zu Remote-SFTP-Pfad"""
-        return posixpath.join(self.config.remote_path, dav_path.lstrip('/'))
+        """
+        Konvertiert DAV-Pfad zu Remote-SFTP-Pfad.
+        Lehnt Pfade ab, die '..' aus dem Remote-Root herausführen würden.
+        """
+        remote_path = posixpath.normpath(
+            posixpath.join(self.config.remote_path, dav_path.lstrip('/'))
+        )
 
-    def _sftp_attr_to_dav_resource(self, dav_path, attr, name, environ):
-        """Konvertiert SFTP-Attribute zu DAV-Ressource"""
-        resource_dav_path = util.join_uri(dav_path, name)
+        root_prefix = self._remote_root.rstrip('/') + '/'
+        if remote_path != self._remote_root and not remote_path.startswith(root_prefix):
+            self._logger.warning(
+                f"Pfad-Traversal-Versuch abgewiesen: {dav_path!r} -> {remote_path!r}"
+            )
+            raise DAVError(HTTP_FORBIDDEN, "Access outside root is not allowed")
 
-        if stat.S_ISDIR(attr.st_mode):
-            return SFTPCollection(resource_dav_path, environ, self)
+        return remote_path
 
-        return SFTPNonCollection(resource_dav_path, environ, self, attr)
+    @contextmanager
+    def _dav_errors(self, action, path):
+        """Übersetzt SFTP-Fehler in passende WebDAV-Fehler"""
+        try:
+            yield
+        except FileNotFoundError as e:
+            self._logger.debug(f"{action}: nicht gefunden: {path}")
+            raise DAVError(HTTP_NOT_FOUND, f"Path not found: {path}") from e
+        except OSError as e:
+            self._logger.error(f"{action} fehlgeschlagen für {path}: {e}")
+            raise DAVError(HTTP_FORBIDDEN, str(e)) from e
+
+    @contextmanager
+    def _sftp(self, action, path):
+        """Pool-Verbindung mit Fehlerübersetzung"""
+        self._logger.debug(f"{action}: {path}")
+        with self._dav_errors(action, path), self.pool.get_connection() as sftp:
+            yield sftp
 
     # ------------------------------------------------------------------------
-    # Provider Interface
+    # Lesen
     # ------------------------------------------------------------------------
 
     def get_resource_inst(self, path: str, environ: dict):
-        """
-        Gibt Ressourcen-Instanz für einen Pfad zurück.
-        WICHTIG: environ wird NICHT gespeichert (Race Condition vermeiden!)
-        """
-        _logger.debug(f"get_resource_inst({path})")
+        """Gibt Ressourcen-Instanz für einen Pfad zurück (None: nicht vorhanden)"""
+        self._logger.debug(f"get_resource_inst({path})")
         remote_path = self._to_remote_path(path)
 
         try:
             with self.pool.get_connection() as sftp:
-                attr = sftp.stat(remote_path)
+                attr = sftp.lstat(remote_path)
+                is_symlink = stat.S_ISLNK(attr.st_mode)
+                if is_symlink:
+                    attr = sftp.stat(remote_path)
         except FileNotFoundError:
-            _logger.debug(f"Ressource nicht gefunden: {remote_path}")
             return None
-        except IOError as e:
-            _logger.error(f"IOError bei get_resource_inst für {remote_path}: {e}")
-            raise DAVError(HTTP_FORBIDDEN, str(e))
+        except OSError as e:
+            self._logger.error(f"Zugriff auf {remote_path} fehlgeschlagen: {e}")
+            raise DAVError(HTTP_FORBIDDEN, str(e)) from e
 
-        # Root-Verzeichnis
-        if path == "/":
-            return SFTPCollection(path, environ, self)
+        return self._make_resource(path, environ, attr, is_symlink)
 
-        # Alle anderen Pfade
-        name = posixpath.basename(path)
-        parent_path = posixpath.dirname(path)
+    def _make_resource(self, path, environ, attr, is_symlink):
+        if stat.S_ISDIR(attr.st_mode):
+            return SFTPCollection(path, environ, self, attr, is_symlink)
+        if stat.S_ISREG(attr.st_mode):
+            return SFTPNonCollection(path, environ, self, attr)
+        # Sockets, FIFOs, Geräte: über WebDAV nicht darstellbar, Lesen kann hängen
+        return None
 
-        return self._sftp_attr_to_dav_resource(parent_path, attr, name, environ)
-
-    def _sftp_get_member_names(self, path):
-        """Gibt Liste von Dateinamen in einem Verzeichnis zurück"""
-        _logger.debug(f"_sftp_get_member_names({path})")
+    def list_members(self, path, environ):
+        """Listet ein Verzeichnis. Die Attribute kommen direkt mit der Liste,
+        so ist kein zusätzlicher Roundtrip pro Datei nötig."""
         remote_path = self._to_remote_path(path)
+        members = []
 
-        try:
-            with self.pool.get_connection() as sftp:
-                names = []
-                for attr in sftp.listdir_attr(remote_path):
-                    if attr.filename not in (".", ".."):
-                        names.append(attr.filename)
-                return names
-        except FileNotFoundError:
-            _logger.warning(f"Verzeichnis nicht gefunden: {remote_path}")
-            raise DAVError(HTTP_NOT_FOUND, f"Path not found: {path}")
-        except IOError as e:
-            _logger.error(f"IOError bei _sftp_get_member_names für {remote_path}: {e}")
-            raise DAVError(HTTP_FORBIDDEN, str(e))
+        with self._sftp("Verzeichnis lesen", remote_path) as sftp:
+            for attr in sftp.listdir_attr(remote_path):
+                name = attr.filename
+                if name in (".", ".."):
+                    continue
+                is_symlink = stat.S_ISLNK(attr.st_mode)
+                if is_symlink:
+                    try:
+                        attr = sftp.stat(posixpath.join(remote_path, name))
+                    except OSError as e:
+                        self._logger.debug(f"Überspringe defekten Link {name}: {e}")
+                        continue
+                member = self._make_resource(
+                    util.join_uri(path, name), environ, attr, is_symlink
+                )
+                if member is not None:
+                    members.append(member)
 
-    def is_read_only(self):
-        return False
+        return members
 
-    def create_collection(self, path):
-        """Erstellt ein Verzeichnis"""
-        _logger.debug(f"create_collection({path})")
+    def get_attr(self, path):
+        """Liest die aktuellen Attribute (folgt Symlinks)"""
         remote_path = self._to_remote_path(path)
+        with self._sftp("Attribute lesen", remote_path) as sftp:
+            return sftp.stat(remote_path)
 
-        try:
-            with self.pool.get_connection() as sftp:
-                sftp.mkdir(remote_path)
-        except IOError as e:
-            _logger.error(f"Fehler beim Erstellen von {remote_path}: {e}")
-            raise DAVError(HTTP_FORBIDDEN, str(e))
+    def get_content_stream(self, path):
+        """
+        Öffnet einen SFTP-Filehandle zum direkten Lesen (Streaming statt
+        die komplette Datei vorher in den Speicher zu laden).
+        Die Pool-Verbindung wird bis close() gehalten und danach zurückgegeben.
+        """
+        sftp, remote_file = self._open_stream(path, "rb")
+        return _SFTPReadFile(self.pool, sftp, remote_file, name=path)
 
-    def delete(self, path):
-        """Löscht Datei oder Verzeichnis (rekursiv)"""
-        _logger.debug(f"delete({path})")
-        remote_path = self._to_remote_path(path)
-
-        try:
-            with self.pool.get_connection() as sftp:
-                attr = sftp.stat(remote_path)
-
-                if stat.S_ISDIR(attr.st_mode):
-                    _logger.debug(f"Lösche Verzeichnis rekursiv: {remote_path}")
-                    self._sftp_delete_recursive(sftp, remote_path)
-                else:
-                    _logger.debug(f"Lösche Datei: {remote_path}")
-                    sftp.remove(remote_path)
-        except FileNotFoundError:
-            _logger.warning(f"Zu löschendes Element nicht gefunden: {remote_path}")
-            raise DAVError(HTTP_NOT_FOUND, f"Path not found: {path}")
-        except IOError as e:
-            _logger.error(f"Fehler beim Löschen von {remote_path}: {e}")
-            raise DAVError(HTTP_FORBIDDEN, str(e))
-
-    def move(self, src_path, dest_path, overwrite):
-        """Verschiebt/Benennt Datei oder Verzeichnis um"""
-        _logger.debug(f"move({src_path} -> {dest_path}, overwrite={overwrite})")
-        remote_src = self._to_remote_path(src_path)
-        remote_dest = self._to_remote_path(dest_path)
-
-        with self.pool.get_connection() as sftp:
-            try:
-                # Prüfe ob Ziel existiert
-                sftp.stat(remote_dest)
-                if not overwrite:
-                    raise DAVError(412, "Destination exists and overwrite=False")
-                # Lösche Ziel
-                _logger.debug(f"Ziel existiert, lösche: {remote_dest}")
-                self.delete(dest_path)
-            except FileNotFoundError:
-                pass  # Ziel existiert nicht - OK
-
-            try:
-                sftp.rename(remote_src, remote_dest)
-            except FileNotFoundError:
-                raise DAVError(HTTP_NOT_FOUND, f"Source not found: {src_path}")
-            except IOError as e:
-                _logger.error(f"Move fehlgeschlagen: {e}")
-                raise DAVError(HTTP_FORBIDDEN, str(e))
-
-    def copy(self, src_path, dest_path, overwrite, depth):
-        """Kopiert Datei oder Verzeichnis"""
-        _logger.debug(f"copy({src_path} -> {dest_path}, overwrite={overwrite}, depth={depth})")
-
-        if depth not in ("0", "infinity"):
-            raise DAVError(501, "Only depth '0' and 'infinity' supported")
-
-        remote_src = self._to_remote_path(src_path)
-        remote_dest = self._to_remote_path(dest_path)
-
-        with self.pool.get_connection() as sftp:
-            # Prüfe ob Ziel existiert
-            try:
-                sftp.stat(remote_dest)
-                if not overwrite:
-                    raise DAVError(412, "Destination exists and overwrite=False")
-                self.delete(dest_path)
-            except FileNotFoundError:
-                pass
-
-            try:
-                src_attr = sftp.stat(remote_src)
-
-                if stat.S_ISDIR(src_attr.st_mode):
-                    if depth != "infinity":
-                        raise DAVError(400, "COPY on collection requires depth='infinity'")
-                    _logger.debug(f"Kopiere Verzeichnis rekursiv: {remote_src}")
-                    self._sftp_copy_recursive(sftp, remote_src, remote_dest)
-                else:
-                    _logger.debug(f"Kopiere Datei: {remote_src}")
-                    self._sftp_copy_file(sftp, remote_src, remote_dest)
-            except FileNotFoundError:
-                raise DAVError(HTTP_NOT_FOUND, f"Source not found: {src_path}")
-            except Exception as e:
-                _logger.error(f"Copy fehlgeschlagen: {e}")
-                raise DAVError(HTTP_FORBIDDEN, str(e))
-
-    def get_content_stream(self, path, mode="rb"):
-        """Gibt Dateiinhalt als BytesIO-Stream zurück"""
-        _logger.debug(f"get_content_stream({path})")
-
-        if mode != "rb":
-            raise DAVError(501, "Only 'rb' mode supported")
-
-        remote_path = self._to_remote_path(path)
-
-        try:
-            with self.pool.get_connection() as sftp:
-                with sftp.open(remote_path, "rb") as f:
-                    data = f.read()
-
-            stream = io.BytesIO(data)
-            stream.name = path
-            return stream
-        except FileNotFoundError:
-            raise DAVError(HTTP_NOT_FOUND, f"File not found: {path}")
-        except IOError as e:
-            _logger.error(f"Fehler beim Lesen von {remote_path}: {e}")
-            raise DAVError(HTTP_FORBIDDEN, str(e))
+    # ------------------------------------------------------------------------
+    # Schreiben
+    # ------------------------------------------------------------------------
 
     def begin_write(self, path):
         """
-        Startet Schreibvorgang in temporäre Datei.
-        Der Upload erfolgt erst in end_write() über den Connection Pool.
+        Öffnet einen SFTP-Filehandle zum direkten Schreiben.
+        Die Pool-Verbindung wird bis close() gehalten und danach zurückgegeben.
         """
-        _logger.debug(f"begin_write({path})")
+        sftp, remote_file = self._open_stream(path, "wb")
+        return _SFTPWriteFile(self.pool, sftp, remote_file)
 
-        # Erstelle temporäre Datei im Arbeitsspeicher
-        temp_stream = io.BytesIO()
+    def _open_stream(self, path, mode):
+        remote_path = self._to_remote_path(path)
+        self._logger.debug(f"Öffne {remote_path} ({mode})")
 
-        # Speichere Metadaten für end_write
-        temp_stream._dav_path = path
-        temp_stream._remote_path = self._to_remote_path(path)
-
-        return temp_stream
-
-    def end_write(self, path, stream):
-        """
-        Beendet Schreibvorgang und lädt Datei zu SFTP hoch.
-        Verwendet Connection Pool - keine blockierte Connection!
-        """
-        _logger.debug(f"end_write({path})")
-
-        remote_path = getattr(stream, '_remote_path', self._to_remote_path(path))
-
+        sftp = self.pool.acquire()
         try:
-            # Hole Daten aus temporärem Stream
-            stream.seek(0)
-            data = stream.read()
-            stream.close()
+            with self._dav_errors("Öffnen", remote_path):
+                return sftp, sftp.open(remote_path, mode)
+        except BaseException:
+            self.pool.release(sftp)
+            raise
 
-            _logger.debug(f"Uploade {len(data)} bytes zu {remote_path}")
-
-            # Jetzt Upload über Connection Pool (thread-sicher!)
-            with self.pool.get_connection() as sftp:
-                with sftp.open(remote_path, "wb") as remote_file:
-                    remote_file.write(data)
-
-            _logger.debug(f"Upload erfolgreich: {remote_path}")
-
-        except Exception as e:
-            _logger.error(f"Fehler bei end_write für {remote_path}: {e}")
-            # Cleanup: Schließe Stream falls noch offen
-            try:
-                stream.close()
-            except:
+    def create_file(self, path):
+        """Erstellt eine leere Datei mit den konfigurierten Rechten"""
+        remote_path = self._to_remote_path(path)
+        with self._sftp("Datei anlegen", remote_path) as sftp:
+            with sftp.open(remote_path, "wb"):
                 pass
-            raise DAVError(HTTP_FORBIDDEN, str(e))
+            self._apply_mode(sftp, remote_path, self.config.file_mode)
 
-    # ------------------------------------------------------------------------
-    # Hilfsmethoden
-    # ------------------------------------------------------------------------
+    def create_collection(self, path, default_mode=None):
+        """Erstellt ein Verzeichnis mit den konfigurierten Rechten (sonst
+        default_mode, sonst umask des Servers)"""
+        mode = self.config.dir_mode
+        if mode is None:
+            mode = default_mode
+        remote_path = self._to_remote_path(path)
+        with self._sftp("Ordner anlegen", remote_path) as sftp:
+            sftp.mkdir(remote_path)
+            self._apply_mode(sftp, remote_path, mode)
 
-    def _sftp_delete_recursive(self, sftp, remote_dir_path):
-        """Löscht Verzeichnis rekursiv"""
+    def _apply_mode(self, sftp, remote_path, mode):
+        """Setzt Rechte explizit per chmod, da beim Anlegen die umask des
+        Servers dazwischenfunkt."""
+        if mode is None:
+            return
         try:
-            for attr in sftp.listdir_attr(remote_dir_path):
-                if attr.filename in ('.', '..'):
-                    continue
+            # Ein vom Elternordner geerbtes setgid-Bit (gemeinsame
+            # Gruppenordner) darf durch das chmod nicht verloren gehen.
+            inherited = sftp.stat(remote_path).st_mode & 0o7000
+            sftp.chmod(remote_path, mode | inherited)
+        except OSError as e:
+            # Manche Dateisysteme kennen kein chmod - die Datei ist trotzdem da
+            self._logger.warning(
+                f"Rechte {mode:o} für {remote_path} nicht gesetzt: {e}"
+            )
 
-                item_path = posixpath.join(remote_dir_path, attr.filename)
+    def set_mtime(self, path, seconds):
+        """Setzt die Änderungszeit, die Zugriffszeit bleibt unverändert"""
+        remote_path = self._to_remote_path(path)
+        with self._sftp("Änderungszeit setzen", remote_path) as sftp:
+            atime = sftp.stat(remote_path).st_atime
+            sftp.utime(remote_path, (atime, seconds))
 
-                if stat.S_ISDIR(attr.st_mode):
-                    self._sftp_delete_recursive(sftp, item_path)
-                else:
-                    sftp.remove(item_path)
+    def delete(self, path):
+        """Löscht Datei oder Verzeichnis (rekursiv)"""
+        remote_path = self._to_remote_path(path)
+        if remote_path == self._remote_root:
+            raise DAVError(HTTP_FORBIDDEN, "Root must not be deleted")
 
-            sftp.rmdir(remote_dir_path)
-        except Exception as e:
-            _logger.error(f"Rekursives Löschen fehlgeschlagen für {remote_dir_path}: {e}")
-            raise
+        with self._sftp("Löschen", remote_path) as sftp:
+            # lstat: bei einem Link nur den Link löschen, nie das Ziel
+            if stat.S_ISDIR(sftp.lstat(remote_path).st_mode):
+                self._delete_recursive(sftp, remote_path)
+            else:
+                sftp.remove(remote_path)
 
-    def _sftp_copy_file(self, sftp, remote_src, remote_dest):
-        """Kopiert einzelne Datei"""
-        try:
-            with sftp.open(remote_src, 'rb') as f_src:
-                data = f_src.read()
-
-            with sftp.open(remote_dest, 'wb') as f_dest:
-                f_dest.write(data)
-
-            # Kopiere Permissions
-            attr = sftp.stat(remote_src)
-            sftp.chmod(remote_dest, attr.st_mode)
-        except Exception as e:
-            _logger.error(f"Datei-Copy fehlgeschlagen: {remote_src} -> {remote_dest}: {e}")
-            raise
-
-    def _sftp_copy_recursive(self, sftp, remote_src_dir, remote_dest_dir):
-        """Kopiert Verzeichnis rekursiv"""
-        try:
-            # Erstelle Zielverzeichnis
-            sftp.mkdir(remote_dest_dir)
-
-            # Kopiere Permissions
-            attr_src = sftp.stat(remote_src_dir)
-            sftp.chmod(remote_dest_dir, attr_src.st_mode)
-        except IOError as e:
-            _logger.warning(f"Verzeichnis {remote_dest_dir} existiert bereits: {e}")
-
-        # Kopiere Inhalte
-        for attr in sftp.listdir_attr(remote_src_dir):
+    def _delete_recursive(self, sftp, remote_dir):
+        for attr in sftp.listdir_attr(remote_dir):
             if attr.filename in ('.', '..'):
                 continue
-
-            src_item = posixpath.join(remote_src_dir, attr.filename)
-            dest_item = posixpath.join(remote_dest_dir, attr.filename)
-
+            item_path = posixpath.join(remote_dir, attr.filename)
             if stat.S_ISDIR(attr.st_mode):
-                self._sftp_copy_recursive(sftp, src_item, dest_item)
+                self._delete_recursive(sftp, item_path)
             else:
-                self._sftp_copy_file(sftp, src_item, dest_item)
+                sftp.remove(item_path)
+        sftp.rmdir(remote_dir)
 
+    def move(self, src_path, dest_path):
+        """Verschiebt/Benennt um. Ein vorhandenes Ziel hat WsgiDAV vorher
+        gelöscht (oder den Request abgelehnt)."""
+        remote_src = self._to_remote_path(src_path)
+        remote_dest = self._to_remote_path(dest_path)
+        with self._sftp("Verschieben", remote_src) as sftp:
+            sftp.rename(remote_src, remote_dest)
 
-# ============================================================================
-# HAUPTPROGRAMM
-# ============================================================================
+    def copy_file(self, src_path, dest_path):
+        """Kopiert eine einzelne Datei samt Änderungszeit"""
+        remote_src = self._to_remote_path(src_path)
+        remote_dest = self._to_remote_path(dest_path)
+        with self._sftp("Kopieren", remote_src) as sftp:
+            attr = sftp.stat(remote_src)
+            mode = self.config.file_mode
+            if mode is None:
+                mode = attr.st_mode & 0o777
+            with (
+                sftp.open(remote_src, 'rb') as f_src,
+                sftp.open(remote_dest, 'wb') as f_dest,
+            ):
+                # Rechte vor dem Inhalt setzen, damit private Dateien nicht
+                # zwischenzeitlich lesbar sind
+                self._apply_mode(sftp, remote_dest, mode)
+                shutil.copyfileobj(f_src, f_dest, COPY_BUFFER_SIZE)
+            sftp.utime(remote_dest, (attr.st_atime, attr.st_mtime))
 
-if __name__ == "__main__":
-    logging.basicConfig(
-        level=logging.DEBUG,
-        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-    )
-
-    try:
-        # Lade Konfiguration
-        config = SFTPConfig.from_ssh_config(
-            host="samson",
-            ssh_config_path="~/.ssh/config",
-            remote_path="/tmp",
-            pool_size=3
-        )
-
-        # Erstelle Provider
-        provider = SFTPProvider(config)
-
-    except Exception as e:
-        _logger.critical(f"Fehler beim Initialisieren: {e}")
-        _logger.critical("Bitte SSH-Konfiguration überprüfen!")
-        exit(1)
-
-    # Konfiguriere WsgiDAV
-    webdav_config = {
-        "provider_mapping": {
-            "/": provider,
-        },
-        "http_authenticator": {
-            "domain_controller": None  # Keine WebDAV-Auth
-        },
-        "simple_dc": {
-            "user_mapping": {
-                "*": True  # ⚠️ ACHTUNG: Jeder hat Zugriff!
-            }
-        },
-        "verbose": 3,
-        "logging": {
-            "enable": True,
-            "enable_loggers": [],
-        }
-    }
-
-    app = WsgiDAVApp(webdav_config)
-
-    _logger.info("=" * 60)
-    _logger.info("WebDAV-SFTP Server gestartet")
-    _logger.info(f"URL: http://localhost:8080/")
-    _logger.info(f"Backend: {config.user}@{config.host}:{config.remote_path}")
-    _logger.info(f"Connection Pool: {config.pool_size} Verbindungen")
-    _logger.info("=" * 60)
-
-    from cheroot import wsgi
-
-    server = wsgi.Server(
-        bind_addr=("localhost", 8080),
-        wsgi_app=app,
-        numthreads=10  # Unterstützt bis zu 10 parallele Requests
-    )
-
-    try:
-        server.start()
-    except KeyboardInterrupt:
-        _logger.info("\nServer wird gestoppt...")
-        provider.pool.close()
-        server.stop()
-        _logger.info("Auf Wiedersehen!")
+    def copy_symlink(self, src_path, dest_path):
+        """Kopiert einen Symlink als Symlink"""
+        remote_src = self._to_remote_path(src_path)
+        remote_dest = self._to_remote_path(dest_path)
+        with self._sftp("Link kopieren", remote_src) as sftp:
+            sftp.symlink(sftp.readlink(remote_src), remote_dest)

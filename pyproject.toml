@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pydavsftp"
+version = "0.1.0"
+description = "WebDAV server that bridges remote SFTP filesystems"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.12"
+dependencies = [
+    "paramiko~=4.0.0",
+    "WsgiDAV~=4.3.3",
+    # 11.0.0 beendet sich unter Python < 3.13 nicht (haengender Thread)
+    "cheroot~=11.1.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest~=9.1",
+    "ruff",
+    "mypy",
+    "pre-commit",
+]
+
+[tool.setuptools]
+py-modules = [
+    "cli",
+    "config_manager",
+    "main",
+    "ssh_helper",
+    "webdav_server",
+    "webdav_sftp",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "PTH"]
+
+[tool.mypy]
+python_version = "3.12"
+exclude = ["venv"]
+ignore_missing_imports = true

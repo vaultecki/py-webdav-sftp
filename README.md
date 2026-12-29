@@ -8,6 +8,10 @@ A Python-based WebDAV server that bridges remote SFTP filesystems, allowing you 
 - **SFTP Backend**: Connect to any SSH/SFTP server using standard SSH configuration
 - **Connection Pooling**: Thread-safe connection management for optimal performance
 - **GUI Application**: User-friendly interface built with Tkinter
+- **Command-Line Interface**: Full CLI for scripting, headless servers, or scheduled/autostart deployments
+- **Windows Explorer without admin rights**: Open the share by address, no drive mapping needed
+- **Modification Times**: File and folder timestamps are shown and preserved like on a local filesystem
+- **Permission Mask**: Choose which permissions new files and folders get on the remote server
 - **Configuration Persistence**: Save and restore your settings
 - **Autostart Support**: Launch the server automatically on application start
 - **Real-time Logging**: Monitor server activity and troubleshoot issues
@@ -15,7 +19,7 @@ A Python-based WebDAV server that bridges remote SFTP filesystems, allowing you 
 
 ## Requirements
 
-- Python 3.8 or higher
+- Python 3.12 or higher
 - SSH key-based authentication configured
 - Basic understanding of SSH configuration
 
@@ -29,7 +33,7 @@ cd PyDAVSFTP
 
 2. Install dependencies:
 ```bash
-pip install -r requirements.txt
+pip install .
 ```
 
 3. Verify your SSH configuration:
@@ -54,22 +58,39 @@ python main.py
    - **Remote Path**: The directory to expose via WebDAV (default: `/tmp`)
    - **Pool Size**: Number of SFTP connections (default: 3)
    - **WebDAV Port**: Listen port (default: 8080)
+   - **Permissions for new files/folders**: Optional, see [Permissions](#permissions-of-new-files-and-folders)
 
 3. Click "Start" to launch the server
 
 4. Access your files via WebDAV:
-   - URL: `http://localhost:8080`
-   - Use any WebDAV client (Windows File Explorer, macOS Finder, etc.)
+   - Windows File Explorer: `\\localhost@8080\DavWWWRoot` in the address bar
+   - Any other WebDAV client: `http://localhost:8080`
+   - Both addresses are shown in the log after starting
 
 ### Command-Line Mode
 
-For scripting or server deployments, use the standalone provider:
+For scripting, headless servers, or scheduled/autostart deployments (no GUI needed), use `cli.py`:
 
 ```bash
-python webdav_sftp.py
+python cli.py --host myserver
 ```
 
-Edit the `__main__` section in `webdav_sftp.py` to configure your SFTP connection.
+`--host` is the only required argument (a host name from your SSH config). All other options have sensible defaults:
+
+```bash
+python cli.py \
+  --host myserver \
+  --ssh-config ~/.ssh/config \
+  --remote-path /home/user/files \
+  --port 8080 \
+  --pool-size 3 \
+  --connection-timeout 10 \
+  --file-mode 640 \
+  --dir-mode 750 \
+  --log-level INFO
+```
+
+Run `python cli.py --help` for the full list of options. Stop the server with `Ctrl+C` (or `SIGTERM`, e.g. from a service manager) - the connection pool is closed automatically.
 
 ## Configuration
 
@@ -99,6 +120,22 @@ Host myserver
 - Pool size (1-10 connections)
 - Higher values support more concurrent operations
 
+#### Permissions of new files and folders
+
+By default the remote server decides (its `umask`). To set permissions explicitly, enter them in octal notation in the GUI ("Rechte für neue Dateien/Ordner auf dem Server", with a readable preview such as `rw-r-----`) or pass `--file-mode` / `--dir-mode`:
+
+| Purpose | Files | Folders |
+|---|---|---|
+| Private | `600` | `700` |
+| Group may read | `640` | `750` |
+| Group may write | `660` | `770` |
+| Everyone may read | `644` | `755` |
+
+- Applies to newly created files and folders only. Overwriting an existing file keeps its permissions.
+- The owner always needs at least `600` (files) or `700` (folders); other values are rejected.
+- A setgid bit inherited from the parent folder (shared group folders) is kept.
+- Copies made on the server (WebDAV `COPY`) use the configured permissions, or those of the source if none are configured.
+
 **Autostart**:
 - Enable automatic server startup
 - Server and UI minimize on launch
@@ -118,8 +155,16 @@ The GUI provides intuitive controls for all operations:
 Once the server is running, connect using any WebDAV client:
 
 **Windows File Explorer**:
-1. Open File Explorer → Computer → Map Network Drive
-2. Enter: `\\localhost@8080\DavWWWRoot`
+
+Enter this in the address bar (adjust the port):
+
+```
+\\localhost@8080\DavWWWRoot
+```
+
+No drive letter, `net use` or admin rights are needed, so this also works where group policies block drive mapping. To keep it handy, pin the folder to Quick Access or create a shortcut to it. The `http://` address opens a read-only listing in the web browser instead.
+
+> **Known Windows limitation**: Explorer accesses WebDAV through the Windows `WebClient` service, which limits transfers to **50 MB per file** by default (`FileSizeLimitInBytes` under `HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters`). Changing it requires admin rights and a restart of the service. The limit is on the Windows side and does not affect other WebDAV clients.
 
 **macOS Finder**:
 1. Go → Connect to Server
@@ -138,7 +183,7 @@ Once the server is running, connect using any WebDAV client:
 The application maintains a pool of persistent SFTP connections:
 - Pre-initialized connections reduce latency
 - Thread-safe resource management
-- Automatic connection recovery
+- Automatic connection recovery, also after the server was unreachable for a while
 - Keepalive monitoring prevents timeout
 
 ### WebDAV Provider
@@ -151,6 +196,12 @@ Maps WebDAV operations to SFTP filesystem operations:
 - `MOVE` → Rename or move
 - `COPY` → Duplicate files/folders
 - `MKCOL` → Create directories
+
+### Modification Times
+
+- Files and folders report their remote modification time.
+- Times sent by the client are applied on the server, so copied files keep their original date. Supported are the Windows Explorer (`Win32LastModifiedTime`), clients that set `getlastmodified`, and the `X-OC-Mtime` upload header.
+- SFTP does not transfer a creation date. The modification time is reported instead.
 
 ### GUI Components
 
@@ -197,10 +248,22 @@ Built with Tkinter for cross-platform compatibility:
 - Verify network stability
 - Check firewall rules
 
+### Windows Explorer Issues
+
+**`\\localhost@8080\DavWWWRoot` is not found**:
+- Check that the server is running and the port matches: `http://localhost:8080` must show a listing in the browser
+- The `WebClient` service must be available. Windows client editions include it and start it on demand; Windows Server editions need the "WebDAV Redirector" feature. The first access after login can take a few seconds.
+
+**Files over 50 MB fail to copy**:
+- This is the default limit of the Windows `WebClient` service, see [From WebDAV Clients](#from-webdav-clients)
+
+**Folders or files cannot be created**:
+- Check the log: "Permission denied" means that the SSH user has no write permission in that remote directory
+
 ## Configuration Files
 
 - **Config Location**: 
-  - Windows: `%APPDATA%\Local\ThaDAVSFTP\ThaDAVSFTP.config`
+  - Windows: `%LOCALAPPDATA%\ThaDAVSFTP\ThaDAVSFTP.config`
   - Linux/macOS: `~/.config/ThaDAVSFTP/ThaDAVSFTP.config`
 
 - **Format**: JSON
@@ -208,20 +271,28 @@ Built with Tkinter for cross-platform compatibility:
 Example configuration:
 ```json
 {
-    "ssh_config_file": "~/.ssh/config",
-    "host": "myserver",
-    "remote_path": "/home/user/files",
-    "pool_size": 3,
-    "webdav_port": 8080,
-    "autostart": false
+    "connections": [
+        {
+            "ssh_config_file": "~/.ssh/config",
+            "host": "myserver",
+            "remote_path": "/home/user/files",
+            "pool_size": 3,
+            "webdav_port": 8080,
+            "file_mode": "640",
+            "dir_mode": "750",
+            "autostart": false
+        }
+    ]
 }
 ```
+
+Leave `file_mode` / `dir_mode` empty (`""`) to use the server's default. A `drive_letter` entry from older versions is ignored.
 
 ## Security Considerations
 
 - **No authentication**: By default, WebDAV access is unrestricted (local connections only)
 - **SSH key-based auth**: Relies on SSH key authentication for remote access
-- **Known hosts verification**: Validates remote server identity using `~/.ssh/known_hosts`
+- **Known hosts verification**: Validates remote server identity using `~/.ssh/known_hosts`. If that file does not exist, **any host key is accepted** (a warning is logged) - connect once with `ssh` to create it
 - **Local binding**: Server binds to localhost only (not accessible from network)
 
 For production use:
@@ -232,21 +303,25 @@ For production use:
 
 ## Dependencies
 
-- **paramiko**: SSH protocol implementation
+- **paramiko**: SSH protocol implementation (also used to parse `~/.ssh/config`)
 - **WsgiDAV**: WebDAV server framework
 - **cheroot**: WSGI HTTP server
-- **sshconf**: SSH configuration parser
 - **tkinter**: GUI (usually included with Python)
 
-See `requirements.txt` for exact versions.
+See `pyproject.toml` for exact versions, or install the `dev` extra to additionally get `pytest`, `ruff`, and `mypy` for development.
 
 ## Advanced Usage
 
 ### Custom SFTP Configuration
 
-Edit `webdav_sftp.py` to use different configurations:
+For CLI/scripted usage, all connection settings are exposed as `cli.py` arguments (see [Command-Line Mode](#command-line-mode)) - no source editing required.
+
+To embed the server in your own Python code instead, construct `SFTPConfig` directly:
 
 ```python
+from webdav_server import create_server
+from webdav_sftp import SFTPConfig, SFTPProvider
+
 config = SFTPConfig(
     host="example.com",
     user="username",
@@ -254,39 +329,34 @@ config = SFTPConfig(
     remote_path="/var/data",
     port=2222,
     pool_size=5,
-    connection_timeout=15
+    connection_timeout=15,
+    file_mode=0o640,
+    dir_mode=0o750,
 )
+with SFTPProvider(config) as provider:
+    create_server(provider, port=8080).start()
 ```
 
 ### Logging
 
-Adjust logging level in `main.py`:
+- **GUI**: Adjust the level in `main.py`'s `logging.basicConfig(level=logging.INFO, ...)` call.
+- **CLI**: Use `--log-level DEBUG` (or `WARNING`/`ERROR`) - no source editing needed.
 
-```python
-logging.basicConfig(
-    level=logging.DEBUG,  # Change to DEBUG for verbose output
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
+## Development
+
+Install dev dependencies and run the test suite:
+
+```bash
+pip install -e ".[dev]"
+pytest
+ruff check .
+mypy .
 ```
 
-### Running as Service (Linux)
+Git hooks (ruff + mypy on commit, pytest on push) einrichten:
 
-Create a systemd service file for automatic startup:
-
-```ini
-[Unit]
-Description=ThaDAVSFTP WebDAV SFTP Bridge
-After=network.target
-
-[Service]
-Type=simple
-User=youruser
-WorkingDirectory=/path/to/ThaDAVSFTP
-ExecStart=/usr/bin/python3 /path/to/ThaDAVSFTP/main.py
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
+```bash
+pre-commit install --hook-type pre-commit --hook-type pre-push
 ```
 
 ## License
