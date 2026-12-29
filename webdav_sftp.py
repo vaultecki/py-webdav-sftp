@@ -6,7 +6,7 @@ import socket
 import stat
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Empty, Queue
 
@@ -78,6 +78,8 @@ class SFTPConfig:
     # Rechte für neu angelegte Dateien/Ordner, None = umask des Servers
     file_mode: int | None = None
     dir_mode: int | None = None
+    # Passwort des SSH-Keys. Nur im Arbeitsspeicher, nie in Logs/Konfiguration.
+    passphrase: str | None = field(default=None, repr=False)
 
     @classmethod
     def from_ssh_config(cls, host: str, ssh_config_path: str = "~/.ssh/config",
@@ -100,6 +102,71 @@ class SFTPConfig:
         except Exception as e:
             log.error(f"Fehler beim Lesen der SSH-Konfiguration: {e}")
             raise
+
+
+# ============================================================================
+# PASSWORTGESCHÜTZTE SSH-KEYS
+# ============================================================================
+
+_KEY_CLASSES = (paramiko.Ed25519Key, paramiko.ECDSAKey, paramiko.RSAKey)
+
+
+class PassphraseRequiredError(Exception):
+    """Login gescheitert, und der SSH-Key ist mit einem Passwort geschützt"""
+
+    def __init__(self, keyfile: str):
+        super().__init__(f"SSH-Key ist mit einem Passwort geschützt: {keyfile}")
+        self.keyfile = keyfile
+
+
+class _UnknownHostKeyPolicy(paramiko.MissingHostKeyPolicy):
+    """Lehnt unbekannte Server ab, unterscheidbar von einem Login-Fehler"""
+
+    def missing_host_key(self, client, hostname, key):
+        raise ConnectionError(
+            f"Server {hostname} steht nicht in ~/.ssh/known_hosts. "
+            "Bitte einmal mit ssh verbinden."
+        )
+
+
+def _is_encrypted(keyfile: str) -> bool:
+    for key_class in _KEY_CLASSES:
+        try:
+            key_class.from_private_key_file(keyfile)
+        except paramiko.PasswordRequiredException:
+            return True
+        except Exception as e:
+            _logger.debug(f"{keyfile} ist kein {key_class.__name__}: {e}")
+        else:
+            return False
+    return False
+
+
+def find_encrypted_key(keyfile: str | None) -> str | None:
+    """Liefert den passwortgeschützten Key, der für den Login in Frage kommt.
+    Ohne IdentityFile sind das wie bei ssh die Standard-Keys in ~/.ssh."""
+    if keyfile:
+        candidates = [Path(keyfile)]
+    else:
+        ssh_dir = Path("~/.ssh").expanduser()
+        candidates = [ssh_dir / f"id_{name}" for name in ("ed25519", "ecdsa", "rsa")]
+
+    for path in candidates:
+        if path.is_file() and _is_encrypted(str(path)):
+            return str(path)
+    return None
+
+
+def check_passphrase(keyfile: str, passphrase: str) -> bool:
+    """Prüft lokal, ob das Passwort den Key entsperrt"""
+    for key_class in _KEY_CLASSES:
+        try:
+            key_class.from_private_key_file(keyfile, password=passphrase)
+        except Exception as e:
+            _logger.debug(f"{keyfile} nicht als {key_class.__name__} lesbar: {e}")
+        else:
+            return True
+    return False
 
 
 # ============================================================================
@@ -130,6 +197,10 @@ class SFTPConnectionPool:
             try:
                 self.release(self._create_connection())
                 self._logger.debug(f"Connection {i + 1}/{config.pool_size} erstellt")
+            except PassphraseRequiredError:
+                # Kein Fehler: GUI/CLI fragen nach dem Passwort und starten neu
+                self.close()
+                raise
             except Exception as e:
                 self._logger.error(f"Fehler beim Erstellen von Connection {i + 1}: {e}")
                 self.close()
@@ -138,6 +209,7 @@ class SFTPConnectionPool:
     def _create_connection(self):
         """Erstellt eine neue SFTP-Verbindung"""
         ssh = paramiko.SSHClient()
+        ssh.set_missing_host_key_policy(_UnknownHostKeyPolicy())
 
         # Lade bekannte Host-Keys (sicherer als AutoAddPolicy!)
         try:
@@ -154,6 +226,7 @@ class SFTPConnectionPool:
                 port=self.config.port,
                 username=self.config.user,
                 key_filename=self.config.keyfile,
+                passphrase=self.config.passphrase,
                 compress=True,
                 timeout=self.config.connection_timeout
             )
@@ -174,6 +247,22 @@ class SFTPConnectionPool:
                 raise ValueError(
                     f"Remote path nicht gefunden: {self.config.remote_path}"
                 ) from e
+        except paramiko.SSHException as e:
+            transport = ssh.get_transport()
+            # Der Host-Key ist erst nach dem Verbindungsaufbau bekannt: ab da
+            # kann es nur noch am Login liegen (oder am falschen Host-Key).
+            login_failed = (
+                transport is not None
+                and transport.host_key is not None
+                and not transport.is_authenticated()
+                and not isinstance(e, paramiko.BadHostKeyException)
+            )
+            ssh.close()
+            if login_failed and self.config.passphrase is None:
+                keyfile = find_encrypted_key(self.config.keyfile)
+                if keyfile:
+                    raise PassphraseRequiredError(keyfile) from e
+            raise
         except Exception:
             ssh.close()
             raise

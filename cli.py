@@ -5,14 +5,23 @@ Geeignet für Scripting, Server-Deployments oder Autostart (z.B. via
 Windows-Aufgabenplanung oder systemd), wo keine Tkinter-Oberfläche gewünscht ist.
 """
 import argparse
+import getpass
 import logging
 import signal
 import sys
 
 from webdav_server import access_urls, create_server
-from webdav_sftp import SFTPConfig, SFTPProvider, parse_mode
+from webdav_sftp import (
+    PassphraseRequiredError,
+    SFTPConfig,
+    SFTPProvider,
+    check_passphrase,
+    parse_mode,
+)
 
 _logger = logging.getLogger(__name__)
+
+PASSPHRASE_ATTEMPTS = 3
 
 
 def _mode_arg(directory):
@@ -73,6 +82,30 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def ask_passphrase(keyfile):
+    """Fragt verdeckt nach dem Passwort des SSH-Keys"""
+    if not sys.stdin or not sys.stdin.isatty():
+        raise RuntimeError(
+            f"Der SSH-Key {keyfile} ist mit einem Passwort geschützt, und ohne "
+            "Terminal ist keine Eingabe möglich. Bitte einen SSH-Agent verwenden."
+        )
+    for _ in range(PASSPHRASE_ATTEMPTS):
+        passphrase = getpass.getpass(f"Passwort für SSH-Key {keyfile}: ")
+        if check_passphrase(keyfile, passphrase):
+            return passphrase
+        print("Falsches Passwort.", file=sys.stderr)
+    raise RuntimeError(f"Falsches Passwort für SSH-Key {keyfile}")
+
+
+def open_provider(config):
+    """Baut die SSH-Verbindungen auf, fragt nur bei Bedarf nach dem Passwort"""
+    try:
+        return SFTPProvider(config)
+    except PassphraseRequiredError as e:
+        config.passphrase = ask_passphrase(e.keyfile)
+        return SFTPProvider(config)
+
+
 def run(args):
     logging.basicConfig(
         level=getattr(logging, args.log_level),
@@ -95,7 +128,10 @@ def run(args):
         return 1
 
     try:
-        provider = SFTPProvider(config)
+        provider = open_provider(config)
+    except (KeyboardInterrupt, EOFError):
+        _logger.info("Abgebrochen")
+        return 1
     except Exception as e:
         _logger.critical(f"SSH-Verbindung fehlgeschlagen: {e}")
         return 1

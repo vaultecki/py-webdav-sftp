@@ -22,6 +22,14 @@ Laufwerksbuchstaben sind nicht nötig.
 - [ ] Konfiguration speichern, neu starten → Rechte sind noch eingetragen
 - [ ] Fenster bei laufendem Server schließen → der Python-Prozess beendet sich
 
+### SSH-Key mit Passwort (falls vorhanden, ohne laufenden SSH-Agent)
+
+- [ ] "Starten" → Passwortdialog erscheint, Eingabe ist verdeckt
+- [ ] Falsches Passwort → Dialog fragt erneut; richtiges → Status "Läuft"
+- [ ] "Abbrechen" → Status "Gestoppt", erneutes Starten ist möglich
+- [ ] Stoppen und wieder starten → keine erneute Abfrage
+- [ ] CLI fragt im Terminal verdeckt nach dem Passwort
+
 ## 2. Zugriff im Explorer
 
 - [ ] `\\localhost@<port>\DavWWWRoot` in die Adresszeile eingeben → Inhalt des Remote-Path erscheint

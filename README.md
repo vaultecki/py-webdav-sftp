@@ -106,6 +106,13 @@ Host myserver
     Port 22
 ```
 
+### Password-protected SSH Keys
+
+If the key has a passphrase, there are two ways:
+
+- **Enter it when starting**: the GUI opens a password dialog, the CLI prompts in the terminal. The passphrase is kept in memory only, never written to the configuration or the log. The GUI remembers it per key until you close the application, so several connections using the same key ask only once.
+- **SSH agent**: if a running agent (OpenSSH agent or Pageant) already holds the key, you are not asked. The CLI needs this when it runs without a terminal, e.g. from the Windows Task Scheduler or systemd.
+
 ### Application Settings
 
 **SSH Configuration**:
@@ -235,6 +242,9 @@ Built with Tkinter for cross-platform compatibility:
 - Verify SSH key permissions: `chmod 600 ~/.ssh/id_rsa`
 - Test SSH connection: `ssh -i ~/.ssh/id_rsa user@host`
 - Check SSH agent: `ssh-add ~/.ssh/id_rsa`
+
+**Error: "Server ... steht nicht in ~/.ssh/known_hosts"**
+- Connect once with `ssh myserver` and confirm the host key
 
 ### Performance Issues
 

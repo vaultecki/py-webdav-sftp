@@ -4,12 +4,19 @@ import stat
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
+from typing import ClassVar
 
 import ssh_helper
 from config_manager import ConfigManager
 from webdav_server import access_urls, create_server
-from webdav_sftp import SFTPConfig, SFTPProvider, parse_mode
+from webdav_sftp import (
+    PassphraseRequiredError,
+    SFTPConfig,
+    SFTPProvider,
+    check_passphrase,
+    parse_mode,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -86,6 +93,8 @@ class WebDAVServerThread(threading.Thread):
         self._stop_event = threading.Event()
         self.error_callback = error_callback
         self.started = False
+        # Gesetzt, wenn der Start am Passwort dieses SSH-Keys gescheitert ist
+        self.locked_keyfile = None
         self.logger = logger or logging.getLogger(__name__)
 
     def run(self):
@@ -103,6 +112,11 @@ class WebDAVServerThread(threading.Thread):
             self.logger.info(f"WebDAV Server gestartet auf Port {self.webdav_port}")
 
             self.server.serve()
+
+        except PassphraseRequiredError as e:
+            # Der Tab fragt im Tk-Thread nach und startet einen neuen Thread
+            self.logger.info(str(e))
+            self.locked_keyfile = e.keyfile
 
         except Exception as e:
             self.logger.error(f"Fehler beim Starten des Servers: {e}")
@@ -127,6 +141,9 @@ class ConnectionTab:
     Server-Thread und eigenem Log - entspricht einem Tab im Notebook."""
 
     _id_counter = itertools.count(1)
+    # Passwörter je SSH-Key, für alle Tabs bis zum Programmende. Wird nie gespeichert.
+    _passphrases: ClassVar[dict[str, str]] = {}
+    _passphrase_dialog_open = False
 
     def __init__(self, notebook, config_dict=None):
         self.id = next(ConnectionTab._id_counter)
@@ -410,16 +427,7 @@ class ConnectionTab:
             self.status_label.config(text="● Verbinde...", foreground="orange")
             self.start_button.config(text="Stoppen", state="disabled")
             self.log("⏳ Starte Server, baue SSH-Verbindungen auf...")
-
-            self.server_thread = WebDAVServerThread(
-                sftp_config,
-                self.webdav_port_var.get(),
-                error_callback=self.on_server_error,
-                logger=self.logger,
-            )
-            self.server_thread.start()
-
-            self.frame.after(100, self.check_server_started)
+            self._launch(sftp_config, self.webdav_port_var.get())
 
         except Exception as e:
             self.logger.error(f"Fehler beim Starten: {e}", exc_info=True)
@@ -430,6 +438,59 @@ class ConnectionTab:
             messagebox.showerror(
                 "Fehler", f"Server konnte nicht gestartet werden:\n{e}"
             )
+
+    def _launch(self, sftp_config, port):
+        self.server_thread = WebDAVServerThread(
+            sftp_config,
+            port,
+            error_callback=self.on_server_error,
+            logger=self.logger,
+        )
+        self.server_thread.start()
+        self.frame.after(100, self.check_server_started)
+
+    def _unlock_and_restart(self):
+        """Fragt nach dem Passwort des SSH-Keys und startet den Server erneut"""
+        # Beim Autostart mehrerer Tabs nacheinander fragen. Nutzen sie denselben
+        # Key, reicht die erste Eingabe.
+        if ConnectionTab._passphrase_dialog_open:
+            self.frame.after(200, self._unlock_and_restart)
+            return
+
+        thread = self.server_thread
+        passphrase = self._passphrases.get(thread.locked_keyfile)
+        if passphrase is None or not check_passphrase(
+            thread.locked_keyfile, passphrase
+        ):
+            ConnectionTab._passphrase_dialog_open = True
+            try:
+                passphrase = self._ask_passphrase(thread.locked_keyfile)
+            finally:
+                ConnectionTab._passphrase_dialog_open = False
+
+        if passphrase is None:
+            self.log("Passwortabfrage abgebrochen")
+            self.start_button.config(state="normal")
+            self.stop_server()
+            return
+
+        self._passphrases[thread.locked_keyfile] = passphrase
+        thread.config.passphrase = passphrase
+        self._launch(thread.config, thread.webdav_port)
+
+    def _ask_passphrase(self, keyfile):
+        """Liefert das richtige Passwort oder None bei Abbruch"""
+        hint = ""
+        while True:
+            passphrase = simpledialog.askstring(
+                "SSH-Key entsperren",
+                f"{hint}Passwort für den SSH-Key\n{keyfile}\n({self.tab_title()}):",
+                show="*",
+                parent=self.frame.winfo_toplevel(),
+            )
+            if passphrase is None or check_passphrase(keyfile, passphrase):
+                return passphrase
+            hint = "Falsches Passwort, bitte erneut versuchen.\n\n"
 
     def check_server_started(self):
         """Prüft ob Server erfolgreich gestartet wurde"""
@@ -452,6 +513,8 @@ class ConnectionTab:
 
         elif self.server_thread.is_alive():
             self.frame.after(100, self.check_server_started)
+        elif self.server_thread.locked_keyfile:
+            self._unlock_and_restart()
         else:
             if self.is_running:
                 self.on_server_error("Server konnte nicht gestartet werden")
